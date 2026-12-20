@@ -1,0 +1,12 @@
+# A module from an extension: shared fragments come from ${STACK_LIB}, its keys from the extension's .env.
+services:
+  demo:
+    extends:
+      file: ${STACK_LIB:?run through ./stack}/pia-gateway.yaml
+      service: pia-gateway
+    container_name: demo
+    environment:
+      DEMO_OWN: ${DEMO_OWN:?}
+    volumes:
+      - ${CONFIG_PATH:?}/demo/data:/data
+      - ${DEMO_SHARED:?}:/shared

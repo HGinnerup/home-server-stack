@@ -1,0 +1,1169 @@
+#!/usr/bin/env bash
+# stack: install and run the modules of this repo as separate compose projects.
+# Usage: ./stack help
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+MODULES_DIR=$ROOT/modules
+EXTENSIONS_DIR=$ROOT/extensions
+# Shared compose fragments; extension modules reference them as ${STACK_LIB}/<file>.
+export STACK_LIB=$ROOT/lib
+ENABLED_FILE=$ROOT/modules.enabled
+ROOT_ENV=$ROOT/.env
+DRY_RUN=${STACK_DRY_RUN:-0}
+ASSUME_YES=${STACK_YES:-0}
+
+die()  { echo "stack: $*" >&2; exit 1; }
+# confirm QUESTION: yes with --yes, else ask (default no).
+confirm() {
+  [[ $ASSUME_YES == 1 ]] && { echo "$1 [y/N] y (--yes)" >&2; return 0; }
+  local answer
+  read -r -p "$1 [y/N] " answer
+  [[ $answer == [yY]* ]]
+}
+info() { echo "==> $*" >&2; }
+run()  { if [[ $DRY_RUN == 1 ]]; then printf '+'; printf ' %q' "$@"; echo; else "$@"; fi; }
+
+usage() {
+  cat <<'EOF'
+Usage: ./stack <command> [module...]
+
+Setup
+  init                    create .env files from the examples, generate secrets
+  configure [m...]        ask for every blank value in .env and the modules' .env files
+  install                 pick modules interactively (dependencies are added), then init
+  enable|disable <m...>   add or remove modules from modules.enabled
+  list                    all modules, which are enabled, and their RAM estimate
+  extensions              the extensions in extensions/ and the modules each adds
+
+Run (default: every enabled module, in dependency order)
+  up|down|pull|ps|logs|restart|config [m...]
+  compose <m> <args...>   any docker compose command for one module (all instances)
+  dump [m...]             write database dumps to ${CONFIG_PATH}/_dumps for backup
+
+Tailnet
+  serve apply|status|reset [--dry-run]   publish the enabled modules' SERVE entries with `tailscale serve`
+  tailnet policy [--dry-run]             add to the live policy what it lacks of host/tailnet-policy.hujson,
+                                         host/tailnet-policy.local.hujson (people), each extension's
+                                         tailnet-policy.hujson and this host's part (its
+                                         tag, its Services' tags and approvals, its modules' NEEDS). Never
+                                         removes or changes anything; shows the diff, asks first
+  tailnet setup [--dry-run] [--yes]      policy, then MagicDNS, HTTPS, a tagged Service per SERVE name with its
+                                         ports, the TS_AUTHKEY client if .env has none, this machine's tag, the
+                                         tailnet's DNS servers if a module serves DNS (adguard), and its
+                                         Services published and approved. Asks once (--yes: doesn't).
+                                         Both need an admin credential (an API access token or OAuth client):
+                                         they explain and ask, or read TS_API_KEY (or TS_API_CLIENT_ID +
+                                         TS_API_CLIENT_SECRET) from the environment; never from .env
+
+Options: --dry-run (also STACK_DRY_RUN=1) prints docker/tailscale commands instead of running them.
+         --yes, -y (also STACK_YES=1) answers yes to the confirmations of tailnet policy/setup.
+EOF
+}
+
+# ---------------------------------------------------------------- env files
+
+# env_get FILE KEY: the raw value of KEY in a dotenv file (quotes and inline comments removed).
+env_get() {
+  local file=$1 key=$2 line
+  [[ -f $file ]] || return 0
+  line=$(grep -E "^${key}=" "$file" | tail -n1) || return 0
+  line=${line#*=}
+  if [[ $line =~ ^\"([^\"]*)\" ]] || [[ $line =~ ^\'([^\']*)\' ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  else
+    line=${line%%[[:space:]]#*}
+    printf '%s' "${line%"${line##*[![:space:]]}"}"
+  fi
+}
+
+root_get() { env_get "$ROOT_ENV" "$1"; }
+
+# BASE_PATH may be relative to the repo root; compose would resolve it per module, so make it absolute.
+export_base_path() {
+  [[ -f $ROOT_ENV ]] || die "no .env yet: run ./stack init"
+  local base
+  base=$(root_get BASE_PATH)
+  [[ -n $base ]] || die "BASE_PATH is not set in .env"
+  [[ $base == /* ]] || base=$ROOT/${base#./}
+  export BASE_PATH=$base
+}
+
+# Refuse to start when the data drive is missing: docker would create empty folders in its place.
+check_mount() {
+  local marker
+  marker=$(root_get STACK_MOUNT_MARKER)
+  [[ -n $marker ]] || return 0
+  [[ $marker == /* ]] || marker=$BASE_PATH/$marker
+  [[ -e $marker ]] || die "mount marker $marker is missing: is the data drive mounted? (touch it once the drive is in place)"
+}
+
+# Fill keys written as `KEY= # generate` with a random hex secret.
+generate_secrets() {
+  local file=$1 key secret
+  while IFS= read -r key; do
+    secret=$(openssl rand -hex 32)
+    sed -i -E "s|^${key}=[[:space:]]*#[[:space:]]*generate.*$|${key}=${secret} # generated|" "$file"
+    info "generated $key in ${file#"$ROOT"/}"
+  done < <(grep -oE '^[A-Z0-9_]+=[[:space:]]*#[[:space:]]*generate' "$file" | cut -d= -f1)
+}
+
+init_env() {
+  local example=$1 target=${1%.example}
+  [[ -f $example ]] || return 0
+  if [[ ! -f $target ]]; then
+    cp "$example" "$target"
+    info "created ${target#"$ROOT"/}"
+  fi
+  chmod 600 "$target"
+  generate_secrets "$target"
+}
+
+# blank_keys FILE: keys whose value is empty (commented-out keys are not counted).
+blank_keys() {
+  local key
+  while IFS= read -r key; do
+    [[ -z $(env_get "$1" "$key") ]] && echo "$key"
+  done < <(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' "$1" | cut -d= -f1 | awk '!seen[$0]++')
+}
+
+# key_help FILE KEY: the comment lines directly above KEY.
+key_help() {
+  awk -v k="$2" '
+    index($0, k "=") == 1 { for (i = 1; i <= n; i++) print buf[i]; exit }
+    /^[[:space:]]*#/      { buf[++n] = $0; next }
+                          { n = 0 }' "$1"
+}
+
+# dotenv_quote VALUE: single-quote values compose would otherwise split or interpolate ($, #, spaces).
+dotenv_quote() {
+  local v=$1
+  if [[ $v =~ ^\'.*\'$ || $v =~ ^\".*\"$ ]]; then printf '%s' "$v"; return; fi
+  if [[ $v =~ [[:space:]\#\$\"\\] ]]; then
+    [[ $v == *\'* ]] && return 1
+    printf "'%s'" "$v"
+  else
+    printf '%s' "$v"
+  fi
+}
+
+# env_set_blank FILE KEY VALUE: put VALUE in KEY's blank line, keeping any inline comment.
+env_set_blank() {
+  local file=$1 tmp
+  tmp=$(umask 077 && mktemp "$file.XXXXXX")
+  K=$2 V=$3 awk '
+    BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"] }
+    index($0, k "=") == 1 {
+      rest = substr($0, length(k) + 2); c = ""
+      if (match(rest, /[ \t]+#.*$/)) { c = substr(rest, RSTART); rest = substr(rest, 1, RSTART - 1) }
+      if (rest ~ /^[ \t]*(""|'\'\'')?[ \t]*$/) { print k "=" v c; next }
+    }
+    { print }' "$file" >"$tmp"
+  mv "$tmp" "$file"
+  chmod 600 "$file"
+}
+
+# Ask for every blank value in .env and the given (default: enabled) modules' .env files.
+cmd_configure() {
+  [[ -t 0 ]] || die "configure asks questions: run it in a terminal"
+  local -a mods files=("$ROOT/.env.example")
+  if (($#)); then mods=("$@"); else mapfile -t mods < <(enabled_modules); fi
+  local m
+  for m in "${mods[@]}"; do
+    module_exists "$m" || die "unknown module: $m"
+    module_env_examples "$m"
+  done
+  mapfile -t files < <(printf '%s\n' "${files[@]}" "${MODULE_EXAMPLES[@]}" | awk '!seen[$0]++')
+  echo "Blank values: type one and press Enter. Enter alone leaves it blank (many are optional)."
+  echo "Secrets (passwords, tokens, keys) are not echoed. Ctrl-C stops; answers so far are saved."
+  local example file key val quoted help left=0 header
+  for example in "${files[@]}"; do
+    [[ -f $example ]] || continue
+    init_env "$example"
+    file=${example%.example}
+    header=0
+    while IFS= read -r key; do
+      if ((!header)); then printf '\n\033[1m== %s\033[0m\n' "${file#"$ROOT"/}"; header=1; fi
+      echo
+      # The example has the current help text; the .env may hold an older copy.
+      help=$(key_help "$example" "$key")
+      [[ -n $help ]] || help=$(key_help "$file" "$key")
+      [[ -n $help ]] && printf '%s\n' "$help"
+      while :; do
+        if [[ $key =~ (PASSWORD|SECRET|TOKEN|AUTHKEY|_KEY)$ ]]; then
+          read -r -s -p "$key= " val </dev/tty || { echo; die "stopped; answers so far are saved"; }
+          echo
+          [[ -n $val ]] && echo "  (${#val} characters)"
+        else
+          read -r -e -p "$key= " val </dev/tty || { echo; die "stopped; answers so far are saved"; }
+        fi
+        [[ -z $val ]] && { left=$((left + 1)); break; }
+        if quoted=$(dotenv_quote "$val"); then
+          env_set_blank "$file" "$key" "$quoted"
+          break
+        fi
+        echo "  a value with spaces, \$ or # cannot also contain a single quote; try again"
+      done
+    done < <(blank_keys "$file")
+  done
+  echo
+  if ((left)); then
+    info "$left value(s) left blank; run ./stack configure again to fill them"
+  else
+    info "no blank values left"
+  fi
+}
+
+# ---------------------------------------------------------------- modules
+
+# Modules come from the core's modules/ and from each extension: a folder extensions/<name>/ (usually a git
+# checkout or a symlink to one) with modules/<module>/ inside and, for keys its modules share, a .env.example.
+# A module name is unique across the core and all extensions.
+declare -A MOD_DIRS=() MOD_EXTS=()
+index_modules() {
+  local f m dir ext
+  for f in "$MODULES_DIR"/*/module.conf "$EXTENSIONS_DIR"/*/modules/*/module.conf; do
+    [[ -f $f ]] || continue
+    dir=${f%/module.conf} m=${dir##*/} ext=""
+    [[ $dir == "$EXTENSIONS_DIR"/* ]] && { ext=${dir#"$EXTENSIONS_DIR"/}; ext=${ext%%/*}; }
+    [[ -z ${MOD_DIRS[$m]:-} ]] ||
+      die "module $m is in both ${MOD_DIRS[$m]#"$ROOT"/} and ${dir#"$ROOT"/}: rename or remove one"
+    MOD_DIRS[$m]=$dir MOD_EXTS[$m]=$ext
+  done
+}
+index_modules
+
+all_modules() { ((${#MOD_DIRS[@]})) && printf '%s\n' "${!MOD_DIRS[@]}" | LC_ALL=C sort; }
+
+module_exists() { [[ -n ${MOD_DIRS[$1]:-} ]]; }
+
+# module_dir MODULE: its folder; ext_dir MODULE: its extension's folder, empty for a core module.
+module_dir() { printf '%s' "${MOD_DIRS[$1]}"; }
+ext_dir() { [[ -n ${MOD_EXTS[$1]} ]] && printf '%s' "$EXTENSIONS_DIR/${MOD_EXTS[$1]}"; return 0; }
+
+# rel PATH: PATH relative to the repo root, for messages.
+rel() { printf '%s' "${1#"$ROOT"/}"; }
+
+# module_env_examples MODULE: add the .env.example files of the module and its extension to MODULE_EXAMPLES.
+module_env_examples() {
+  local ext
+  ext=$(ext_dir "$1")
+  [[ -n $ext ]] && MODULE_EXAMPLES+=("$ext/.env.example")
+  MODULE_EXAMPLES+=("$(module_dir "$1")/.env.example")
+}
+MODULE_EXAMPLES=()
+
+# init_module_env MODULE: create the module's (and its extension's) .env files.
+init_module_env() {
+  local ext
+  ext=$(ext_dir "$1")
+  [[ -n $ext ]] && init_env "$ext/.env.example"
+  init_env "$(module_dir "$1")/.env.example"
+}
+
+enabled_modules() {
+  [[ -f $ENABLED_FILE ]] || return 0
+  grep -vE '^[[:space:]]*(#|$)' "$ENABLED_FILE" || true
+}
+
+# missing_modules: enabled modules that are in no module folder (their extension was removed).
+missing_modules() {
+  local m
+  while IFS= read -r m; do module_exists "$m" || echo "$m"; done < <(enabled_modules)
+}
+
+# check_enabled: refuse to act on a partial list of enabled modules. Runs in the main shell, before any
+# command reads the list in a subshell.
+check_enabled() {
+  local -a missing
+  mapfile -t missing < <(missing_modules)
+  ((${#missing[@]} == 0)) ||
+    die "modules.enabled names ${missing[*]}, in no module folder: put its extension back in extensions/, or ./stack disable ${missing[*]}"
+}
+
+# load_conf MODULE: reset and source module.conf. It sets DESCRIPTION, REQUIRES, RAM_MB, SERVE, NEEDS,
+# HOST_PORTS, TAILNET_DNS, INSTANCES_KEY, INSTANCE_VAR and may define dump() and prepare() functions.
+# MODULE_DIR is the module's own folder, in the core or in an extension.
+load_conf() {
+  DESCRIPTION="" RAM_MB=0 INSTANCES_KEY="" INSTANCE_VAR="" TAILNET_DNS=0
+  REQUIRES=() SERVE=() NEEDS=() HOST_PORTS=()
+  unset -f dump prepare
+  MODULE_DIR=$(module_dir "$1")
+  # shellcheck source=/dev/null
+  source "$MODULE_DIR/module.conf"
+}
+
+# resolve MODULE...: the modules plus everything they require, dependencies first.
+resolve() {
+  local -A seen=()
+  local -a out=()
+  visit() {
+    local m=$1 dep
+    [[ -n ${seen[$m]:-} ]] && return 0
+    module_exists "$m" || die "unknown module: $m"
+    seen[$m]=1
+    load_conf "$m"
+    local -a deps=("${REQUIRES[@]}")
+    for dep in "${deps[@]}"; do visit "$dep"; done
+    out+=("$m")
+  }
+  local m
+  for m in "$@"; do visit "$m"; done
+  printf '%s\n' "${out[@]}"
+}
+
+# targets [MODULE...]: the given modules, or all enabled ones, in dependency order.
+targets() {
+  local -a mods
+  if (($#)); then mods=("$@"); else mapfile -t mods < <(enabled_modules); fi
+  ((${#mods[@]})) || die "no modules given or enabled: run ./stack install or ./stack enable <module>"
+  resolve "${mods[@]}"
+}
+
+project_name() { echo "stack-$1${2:+-$2}"; }
+
+slug() { tr '[:upper:]' '[:lower:]' <<<"$1" | sed -E 's/[^a-z0-9]+/-/g; s/^-|-$//g'; }
+
+# instances MODULE: one line per instance ("" for single-instance modules).
+instances() {
+  load_conf "$1"
+  if [[ -z $INSTANCES_KEY ]]; then echo ""; return; fi
+  local list
+  list=$(env_get "$MODULE_DIR/.env" "$INSTANCES_KEY")
+  [[ -n $list ]] || die "$1: set $INSTANCES_KEY in $(rel "$MODULE_DIR")/.env"
+  tr ', ' '\n\n' <<<"$list" | grep -v '^$'
+}
+
+# compose_one MODULE INSTANCE ARGS...: docker compose with the layered env files: the root's, the extension's
+# (for an extension module), the module's.
+compose_one() {
+  local m=$1 inst=$2; shift 2
+  local dir ext
+  dir=$(module_dir "$m") ext=$(ext_dir "$m")
+  local -a args=(-p "$(project_name "$m" "${inst:+$(slug "$inst")}")" --project-directory "$dir"
+                 -f "$dir/compose.yaml" --env-file "$ROOT_ENV")
+  [[ -n $ext && -f $ext/.env ]] && args+=(--env-file "$ext/.env")
+  [[ -f $dir/.env ]] && args+=(--env-file "$dir/.env")
+  if [[ -n $inst ]]; then
+    load_conf "$m"
+    env "$INSTANCE_VAR=$inst" "STACK_INSTANCE=$(slug "$inst")" docker compose "${args[@]}" "$@"
+  else
+    docker compose "${args[@]}" "$@"
+  fi
+}
+
+# check_data_paths MODULE: every bind mount under CONFIG_PATH must be in the module's own folder.
+check_data_paths() {
+  local bad
+  bad=$(awk -v m="$1" '
+    /^[[:space:]]*#/ { next }
+    {
+      line = $0; sub(/[[:space:]]#.*/, "", line)
+      while (match(line, /\$\{CONFIG_PATH(:\?)?\}\/[^\/:" \t]+/)) {
+        seg = substr(line, RSTART, RLENGTH); dir = seg; sub(/.*\}\//, "", dir)
+        if (dir != m) printf "line %d: %s; ", NR, seg
+        line = substr(line, RSTART + RLENGTH)
+      }
+    }' "$(module_dir "$1")/compose.yaml")
+  [[ -z $bad ]] || die "$1: data must live in \${CONFIG_PATH}/$1/ (compose.yaml ${bad%; })"
+}
+
+# compose_all MODULE ARGS...: run for every instance of a module.
+compose_all() {
+  local m=$1 inst; shift
+  while IFS= read -r inst; do
+    if [[ $DRY_RUN == 1 ]]; then
+      echo "+ docker compose -p $(project_name "$m" "${inst:+$(slug "$inst")}") $*"
+    else
+      compose_one "$m" "$inst" "$@"
+    fi
+  done < <(instances "$m")
+}
+
+# Resolved value of a variable as compose sees it for MODULE (handles ${VAR} references).
+module_var() {
+  compose_one "$1" "" config --environment 2>/dev/null | sed -n "s/^$2=//p" | tail -n1
+}
+
+mem_total_mb() { awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0; }
+
+# ---------------------------------------------------------------- commands
+
+cmd_init() {
+  init_env "$ROOT/.env.example"
+  local m
+  while IFS= read -r m; do module_exists "$m" && init_module_env "$m"; done < <(enabled_modules)
+  export_base_path
+}
+
+write_enabled() {
+  { echo "# Modules started by ./stack (one per line). Edit with ./stack enable/disable/install."
+    printf '%s\n' "$@"; } >"$ENABLED_FILE"
+}
+
+cmd_enable() {
+  (($#)) || die "enable: name at least one module"
+  local -a mods current
+  mapfile -t current < <(enabled_modules)
+  mapfile -t mods < <(resolve "${current[@]}" "$@")
+  write_enabled "${mods[@]}"
+  local m
+  for m in "${mods[@]}"; do init_module_env "$m"; done
+  cmd_list
+}
+
+cmd_disable() {
+  (($#)) || die "disable: name at least one module"
+  local -a keep=() mods
+  mapfile -t mods < <(enabled_modules)
+  local m d drop
+  for m in "${mods[@]}"; do
+    drop=0
+    for d in "$@"; do [[ $m == "$d" ]] && drop=1; done
+    ((drop)) || keep+=("$m")
+  done
+  # refuse to leave a module without its dependencies
+  for m in "${keep[@]}"; do
+    load_conf "$m"
+    for d in "${REQUIRES[@]}"; do
+      [[ " ${keep[*]} " == *" $d "* ]] || die "$m requires $d; disable $m too"
+    done
+  done
+  write_enabled "${keep[@]}"
+  info "disabled: $* (stop running containers with ./stack down $*)"
+}
+
+cmd_list() {
+  local -a enabled
+  mapfile -t enabled < <(enabled_modules)
+  local m mark total=0
+  printf '%-3s %-14s %7s  %s\n' "" MODULE RAM_MB DESCRIPTION
+  while IFS= read -r m; do
+    load_conf "$m"
+    mark=""
+    if [[ " ${enabled[*]} " == *" $m "* ]]; then mark="*"; total=$((total + RAM_MB)); fi
+    printf '%-3s %-14s %7s  %s\n' "$mark" "$m" "$RAM_MB" "$DESCRIPTION"
+  done < <(all_modules)
+  while IFS= read -r m; do
+    printf '%-3s %-14s %7s  %s\n' "!" "$m" "" "enabled, but in no module folder: its extension is not in extensions/"
+  done < <(missing_modules)
+  echo
+  echo "* enabled. Estimated RAM for enabled modules: ${total} MB of $(mem_total_mb) MB on this host."
+}
+
+cmd_extensions() {
+  local ext name m found=0
+  for ext in "$EXTENSIONS_DIR"/*/; do
+    [[ -d $ext ]] || continue
+    ext=${ext%/} name=${ext##*/} found=1
+    local -a mods=()
+    for m in $(all_modules); do [[ ${MOD_EXTS[$m]} == "$name" ]] && mods+=("$m"); done
+    printf '%-20s %s\n' "$name" "${mods[*]:-(no modules: expected $(rel "$ext")/modules/<module>/module.conf)}"
+  done
+  ((found)) || echo "no extensions: clone one into $(rel "$EXTENSIONS_DIR")/<name>/ (see agents/stack.md → Extensions)"
+}
+
+cmd_install() {
+  local -a mods enabled choice
+  mapfile -t mods < <(all_modules)
+  mapfile -t enabled < <(enabled_modules)
+  local m state
+  if command -v whiptail >/dev/null && [[ -t 0 ]]; then
+    local -a items=()
+    for m in "${mods[@]}"; do
+      load_conf "$m"
+      state=OFF; [[ " ${enabled[*]} " == *" $m "* ]] && state=ON
+      items+=("$m" "$(printf '%5s MB  %s' "$RAM_MB" "$DESCRIPTION")" "$state")
+    done
+    local out
+    out=$(whiptail --title "docker-server-stack" --checklist \
+      "Modules to run on this host ($(mem_total_mb) MB RAM). Requirements are added automatically." \
+      22 100 14 "${items[@]}" 3>&1 1>&2 2>&3) || die "cancelled"
+    read -r -a choice <<<"${out//\"/}"
+  else
+    local i=1
+    for m in "${mods[@]}"; do load_conf "$m"; printf '%2d) %-14s %5s MB  %s\n' "$i" "$m" "$RAM_MB" "$DESCRIPTION"; i=$((i + 1)); done
+    local nums n
+    read -r -p "Numbers of the modules to enable (space-separated): " nums
+    choice=()
+    for n in $nums; do [[ $n =~ ^[0-9]+$ ]] && ((n >= 1 && n <= ${#mods[@]})) && choice+=("${mods[n-1]}"); done
+  fi
+  ((${#choice[@]})) || die "no modules selected"
+  local -a resolved
+  mapfile -t resolved < <(resolve "${choice[@]}")
+  write_enabled "${resolved[@]}"
+  cmd_init
+  cmd_list
+  [[ -t 0 ]] && cmd_configure "${resolved[@]}"
+  echo "Next: ./stack up (./stack configure asks for blank values again)"
+}
+
+cmd_compose_verb() {
+  local verb=$1; shift
+  local -a extra=() mods=()
+  while (($#)); do
+    if [[ $1 == -- ]]; then shift; extra=("$@"); break; fi
+    mods+=("$1"); shift
+  done
+  export_base_path
+  local -a list
+  mapfile -t list < <(targets "${mods[@]}")
+  case $verb in
+    up)
+      check_mount
+      for m in "${list[@]}"; do
+        info "up $m"
+        run_prepare "$m"
+        compose_all "$m" up -d --remove-orphans "${extra[@]}"
+      done ;;
+    down)
+      local i
+      for ((i = ${#list[@]} - 1; i >= 0; i--)); do info "down ${list[i]}"; compose_all "${list[i]}" down "${extra[@]}"; done ;;
+    restart)
+      check_mount
+      for m in "${list[@]}"; do compose_all "$m" restart "${extra[@]}"; done ;;
+    pull)    for m in "${list[@]}"; do info "pull $m"; compose_all "$m" pull "${extra[@]}"; done ;;
+    ps)      for m in "${list[@]}"; do compose_all "$m" ps "${extra[@]}"; done ;;
+    logs)    for m in "${list[@]}"; do compose_all "$m" logs --tail 50 "${extra[@]}"; done ;;
+    config)  for m in "${list[@]}"; do info "config $m"; check_data_paths "$m"; compose_all "$m" config --quiet "${extra[@]}" && echo "ok: $m"; done ;;
+  esac
+}
+
+# sudo_if_needed CMD...: run CMD, and again with sudo if it fails (folders under server_config are created
+# by the containers as root). Used by prepare() hooks.
+sudo_if_needed() {
+  "$@" 2>/dev/null && return 0
+  [[ -t 0 ]] || sudo -n true 2>/dev/null || { echo "stack: needs root: sudo $*" >&2; return 1; }
+  sudo "$@"
+}
+
+# run_prepare MODULE: call the module's prepare() before it starts (e.g. to seed a config file).
+run_prepare() {
+  local m=$1 config
+  load_conf "$m"
+  declare -F prepare >/dev/null || return 0
+  if [[ $DRY_RUN == 1 ]]; then echo "+ prepare $m"; return 0; fi
+  config=$(module_var "$m" CONFIG_PATH)
+  [[ -n $config ]] || die "$m: could not resolve CONFIG_PATH"
+  # prepare() may read $CONFIG_PATH and $MODULE_DIR (its own folder), and call env_get and sudo_if_needed.
+  CONFIG_PATH=$config prepare || die "$m: prepare failed"
+}
+
+cmd_compose() {
+  (($# >= 2)) || die "usage: ./stack compose <module> <compose args...>"
+  local m=$1; shift
+  module_exists "$m" || die "unknown module: $m"
+  export_base_path
+  compose_all "$m" "$@"
+}
+
+cmd_dump() {
+  export_base_path
+  check_mount
+  local -a list
+  mapfile -t list < <(targets "$@")
+  local m config dir
+  for m in "${list[@]}"; do
+    load_conf "$m"
+    declare -F dump >/dev/null || continue
+    config=$(module_var "$m" CONFIG_PATH)
+    [[ -n $config ]] || die "$m: could not resolve CONFIG_PATH"
+    dir=$config/_dumps/$m
+    info "dump $m -> $dir"
+    [[ $DRY_RUN == 1 ]] && continue
+    mkdir -p "$dir"
+    # dump() writes into $DUMP_DIR, may read $CONFIG_PATH and call `dc` (docker compose for this module).
+    # shellcheck disable=SC2329
+    dc() { compose_one "$m" "" "$@"; }
+    CONFIG_PATH=$config DUMP_DIR=$dir dump || die "$m: dump failed"
+  done
+}
+
+cmd_serve() {
+  local action=${1:-status}
+  local mode
+  [[ -f $ROOT_ENV ]] || die "no .env yet: run ./stack init"
+  mode=$(root_get TS_SERVE_MODE); mode=${mode:-service}
+  [[ $mode == service || $mode == port ]] || die "TS_SERVE_MODE must be service or port"
+  local ts=${TAILSCALE:-tailscale}
+  if [[ $action == status ]]; then run "$ts" serve status; return; fi
+  [[ $action == apply || $action == reset ]] || die "serve: apply, status or reset"
+
+  local -a list listens
+  mapfile -t list < <(enabled_modules)
+  local m entry name target listen proto port
+  local -A cleared=() used=()
+  for m in "${list[@]}"; do
+    load_conf "$m"
+    # Entry: "<name> <target> <proto>:<port>...". Each port is a listener on svc:<name>.
+    for entry in "${SERVE[@]}"; do
+      read -r name target listen <<<"$entry"
+      read -ra listens <<<"$listen"
+      ((${#listens[@]})) || die "$m: SERVE entry for $name lists no ports"
+      if [[ $mode == service ]]; then
+        if [[ $action == reset ]]; then
+          [[ -n ${cleared[$name]:-} ]] && continue
+          cleared[$name]=1
+          run "$ts" serve clear "svc:$name"
+          continue
+        fi
+        for listen in "${listens[@]}"; do
+          [[ $listen =~ ^(https|http|tcp):([0-9]+)$ ]] || die "$m: bad SERVE port '$listen' for $name"
+          run "$ts" serve --service="svc:$name" --"${BASH_REMATCH[1]}"="${BASH_REMATCH[2]}" "$target"
+        done
+      else
+        # Port mode has one address (the host), so each target is served once, on the target's own
+        # port, with the first listener's protocol. The first entry for a port wins.
+        proto=${listens[0]%%:*}
+        port=${target##*:}; port=${port%%/*}
+        [[ -n ${used[$port]:-} ]] && continue
+        used[$port]=1
+        if [[ $action == apply ]]; then
+          run "$ts" serve --bg --"$proto"="$port" "$target"
+        else
+          run "$ts" serve --"$proto"="$port" off
+        fi
+      fi
+    done
+  done
+  if [[ $action == apply && $mode == service && $DRY_RUN != 1 && -z ${SERVE_FROM_SETUP:-} ]]; then
+    # ./stack tailnet setup auto-approves this host's Services only on its own tag.
+    local tags want
+    want=$(host_tag)
+    tags=$("$ts" status --json 2>/dev/null |
+      python3 -c 'import json, sys; print(" ".join(json.load(sys.stdin)["Self"].get("Tags") or []))' 2>/dev/null) || tags="?"
+    if [[ " $tags " != *" $want "* ]]; then
+      echo
+      echo "This host is not tagged $want (it has: ${tags:-no tags}), so Tailscale waits for an admin to approve"
+      echo "each Service. Run ./stack tailnet setup with an API access token: it tags this machine and approves them."
+    fi
+    echo "Each svc:<name> must exist in the tailnet with all of its ports: ./stack tailnet setup creates them."
+  fi
+}
+
+TS_API=${STACK_TS_API:-https://api.tailscale.com/api/v2}   # override only for testing
+
+# ts_api_token setup|policy: an API access token, from TS_API_KEY or an OAuth client (TS_API_CLIENT_ID +
+# TS_API_CLIENT_SECRET). When none is set it explains the options and asks. Never read from .env: that file is
+# passed to containers, and this credential can rewrite the tailnet.
+ts_api_token() {
+  local purpose=$1
+  if [[ -n ${TS_API_KEY:-} ]]; then printf '%s' "$TS_API_KEY"; return; fi
+  local id=${TS_API_CLIENT_ID:-} secret=${TS_API_CLIENT_SECRET:-} answer
+  if [[ -z $id || -z $secret ]]; then
+    # In the order the console lists them.
+    local -a perms=()
+    if [[ $purpose == setup ]]; then
+      perms+=("General → DNS → Write" "General → Policy File → Write" "General → Services → Write")
+      if [[ -z $(root_get TS_AUTHKEY) ]]; then
+        # It may only give the new client scopes and tags it has itself.
+        perms+=("Keys → Auth Keys → Write, with tag tag:containers (for TS_AUTHKEY; not needed once set)"
+                "Keys → OAuth Keys → Write (for TS_AUTHKEY; not needed once set)")
+      fi
+      perms+=("Settings → Networking Settings → Write")
+    else
+      perms+=("General → Policy File → Write")
+    fi
+    {
+      echo "This needs a Tailscale admin credential. It is not TS_AUTHKEY, and it never goes in .env. Either:"
+      echo
+      echo "  1. An API access token$([[ $purpose == setup ]] && echo " (recommended here: it acts as you, so it can also tag the Services)"):"
+      echo "     https://login.tailscale.com/admin/settings/keys → section \"API access tokens\" → Generate access token."
+      echo "     Not \"Generate auth key\" (tskey-auth-…: that only adds devices). 1 day expiry is enough; it starts tskey-api-."
+      echo
+      echo "  2. An OAuth client: https://login.tailscale.com/admin/settings/oauth → Generate OAuth client, with:"
+      printf '       - %s\n' "${perms[@]}"
+      echo "     (tick Devices → Core → Read or Posture Attributes too if the console asks for them)"
+      [[ $purpose == setup ]] &&
+        echo "     Tailscale refuses to let an OAuth client tag Services, so they are created untagged (seen 2026-12-08)."
+      echo
+      echo "To skip these questions, set TS_API_KEY (or TS_API_CLIENT_ID and TS_API_CLIENT_SECRET) in the shell first."
+    } >&2
+    [[ -t 0 ]] || die "no credential: set TS_API_KEY, or TS_API_CLIENT_ID and TS_API_CLIENT_SECRET, in the environment"
+    echo >&2
+    read -r -p "Which will you use, 1 (access token) or 2 (OAuth client)? [1] " answer </dev/tty || die "stopped"
+    case ${answer:-1} in
+      1)
+        answer=$(ask_key "API access token (tskey-api-…, not shown): ")
+        [[ $answer != tskey-auth-* ]] ||
+          die "that is an auth key (tskey-auth-…), which only adds devices. Revoke it under Auth keys if you don't need it, and use \"Generate access token\" under API access tokens on the same page"
+        [[ $answer == tskey-api-* ]] || die "an API access token starts with tskey-api- (this starts with ${answer:0:6}…)"
+        printf '%s' "$answer"; return ;;
+      2)
+        id=$(ask_key "OAuth client ID: " echo)
+        [[ $id != tskey-* ]] || die "that is a key, not the client ID (the ID is the shorter value next to it)"
+        secret=$(ask_key "OAuth client secret (tskey-client-…, not shown): ")
+        [[ $secret == tskey-client-* ]] || die "an OAuth client secret starts with tskey-client- (this starts with ${secret:0:6}…)" ;;
+      *) die "answer 1 or 2" ;;
+    esac
+  fi
+  local token
+  # Secrets go through stdin, not the command line, so they don't show in ps.
+  token=$(printf 'client_id=%s&client_secret=%s' "$id" "$secret" |
+    curl -fsS -d @- "$TS_API/oauth/token" 2>/dev/null | sed -n 's/.*"access_token" *: *"\([^"]*\)".*/\1/p') || true
+  [[ -n $token ]] || die "Tailscale refused the OAuth client: check the client ID and secret (the client may also have been deleted)"
+  printf '%s' "$token"
+}
+
+# ask_key PROMPT [echo]: read a key from the terminal (hidden unless "echo"), dropping spaces and pasted
+# control sequences.
+ask_key() {
+  local v
+  if [[ ${2:-} == echo ]]; then
+    read -r -p "$1" v </dev/tty || die "stopped"
+  else
+    read -r -s -p "$1" v </dev/tty || die "stopped"
+    echo >&2
+  fi
+  v=${v//$'\e[200~'/}; v=${v//$'\e[201~'/}
+  v=${v//[[:space:][:cntrl:]]/}
+  [[ -n $v ]] || die "nothing entered"
+  printf '%s' "$v"
+}
+
+# ts_api TOKEN ARGS...: curl against the Tailscale API, with the token passed as a header file.
+ts_api() {
+  local token=$1; shift
+  curl -fsS -H @<(printf 'Authorization: Bearer %s\n' "$token") "$@"
+}
+
+# ts_call TOKEN METHOD PATH [JSON-FILE]: request under /tailnet/-/, body to $tmp/resp, prints the HTTP status.
+ts_call() {
+  local token=$1 method=$2 path=$3 data=${4:-}
+  curl -sS -X "$method" -H @<(printf 'Authorization: Bearer %s\n' "$token") \
+    ${data:+-H 'Content-Type: application/json' --data-binary @"$data"} \
+    -o "$tmp/resp" -w '%{http_code}' "$TS_API/tailnet/-/$path" || echo 000
+}
+
+# ts_fail WHAT SCOPE: stop with the API's message and the scope the credential may be missing.
+ts_fail() {
+  local msg
+  msg=$(json_field message <"$tmp/resp" 2>/dev/null) || msg=""
+  die "$1 failed${msg:+: $msg} (the credential needs scope $2)"
+}
+
+# json_field NAME < JSON: a top-level field; booleans as true/false, lists one item per line.
+json_field() {
+  python3 -c '
+import json, sys
+v = json.load(sys.stdin).get(sys.argv[1])
+if isinstance(v, bool): print("true" if v else "false")
+elif isinstance(v, list): print("\n".join(map(str, v)))
+elif v is not None: print(v)' "$1"
+}
+
+ts_tmp() {
+  [[ -n ${tmp:-} ]] && return   # tmp stays global: the EXIT trap runs after the function returns
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+}
+
+# host_tag: this host's tailnet tag, TS_HOST_TAG or tag:host-<hostname>.
+host_tag() {
+  local tag
+  tag=$(root_get TS_HOST_TAG)
+  if [[ -z $tag ]]; then
+    tag=$(hostname -s 2>/dev/null || hostname)
+    tag=tag:host-$(tr '[:upper:]' '[:lower:]' <<<"$tag" | tr -c 'a-z0-9-\n' '-')
+  fi
+  [[ $tag =~ ^tag:[a-z0-9-]+$ ]] || die "TS_HOST_TAG must look like tag:<letters, digits, dashes>: $tag"
+  printf '%s' "$tag"
+}
+
+# host_policy: this host's part of the tailnet policy as JSON, from its enabled modules: its tag, a tag per
+# Service it hosts, auto-approval of those Services on this host only, grants for the modules' NEEDS, and
+# tailnet members' and tagged devices' access to the HOST_PORTS on this host's own address (DNS, which
+# Services can't carry).
+host_policy() {
+  local m entry mode
+  local -a serve=() needs=() hostports=()
+  mode=$(root_get TS_SERVE_MODE); mode=${mode:-service}
+  while IFS= read -r m; do
+    load_conf "$m"
+    for entry in "${SERVE[@]}"; do serve+=("${entry%% *}"); done
+    for entry in "${NEEDS[@]}"; do needs+=("$entry"); done
+    hostports+=("${HOST_PORTS[@]}")
+  done < <(enabled_modules)
+  [[ $mode == service ]] || serve=()
+  HOST_TAG=$(host_tag) SERVE_NAMES="${serve[*]}" NEEDS_LINES=$(printf '%s\n' "${needs[@]}") \
+    HOST_PORTS="${hostports[*]}" python3 -c '
+import json, os
+host = os.environ["HOST_TAG"]
+names = list(dict.fromkeys(os.environ["SERVE_NAMES"].split()))
+owners = {host: ["autogroup:admin"]}
+owners.update({f"tag:{n}": ["autogroup:admin"] for n in names})
+part = {"tagOwners": owners}
+if names:
+    part["autoApprovers"] = {"services": {f"svc:{n}": [host] for n in names}}
+grants = []
+for line in os.environ["NEEDS_LINES"].splitlines():
+    if line.split():
+        svc, *ports = line.split()
+        grants.append({"src": [host], "dst": [f"svc:{svc}"], "ip": ports})
+hostports = list(dict.fromkeys(os.environ["HOST_PORTS"].split()))
+if hostports:
+    grants.append({"src": ["autogroup:member", "autogroup:tagged"], "dst": [host], "ip": hostports})
+if grants:
+    part["grants"] = grants
+print(json.dumps(part, indent="\t"))'
+}
+
+# tailnet_policy TOKEN: add what the policy file has and the live policy lacks (tags, grants, SSH rules,
+# approvers), keeping everything else in the live policy, comments included. Shows the diff, validates and
+# asks before pushing. Returns 2 if declined.
+tailnet_policy() {
+  local token=$1 file=${TAILNET_POLICY:-$ROOT/host/tailnet-policy.hujson} url=$TS_API/tailnet/-/acl
+  local local_file=${file%.hujson}.local.hujson
+  [[ -f $file ]] || die "no policy file: $file"
+  command -v python3 >/dev/null || die "python3 is required"
+  local etag answer backup part what
+  ts_tmp
+  host_policy >"$tmp/host-part.json"
+
+  ts_api "$token" -H 'Accept: application/hujson' -D "$tmp/headers" -o "$tmp/live" "$url" ||
+    die "could not read the tailnet policy (the credential needs scope policy_file)"
+  etag=$(sed -n 's/^[Ee][Tt][Aa][Gg]: *//p' "$tmp/headers" | tr -d '\r')
+  # Add the shared file, the people file (if any) and this host's part, one after the other.
+  local -a parts=("$file")
+  what=${file#"$ROOT"/}
+  if [[ -f $local_file ]]; then parts+=("$local_file"); what+=", ${local_file#"$ROOT"/}"; fi
+  # Each extension may add its own shared part (e.g. what the public proxy may reach of its Services).
+  for part in "$EXTENSIONS_DIR"/*/tailnet-policy.hujson; do
+    [[ -f $part ]] && { parts+=("$part"); what+=", $(rel "$part")"; }
+  done
+  parts+=("$tmp/host-part.json"); what+=" and $(host_tag)'s part"
+  cp "$tmp/live" "$tmp/merged"
+  : >"$tmp/changes"
+  for part in "${parts[@]}"; do
+    python3 "$ROOT/lib/policy-merge.py" "$tmp/merged" "$part" "$tmp/next" >>"$tmp/changes" ||
+      die "could not merge ${part#"$ROOT"/} into the live policy"
+    mv "$tmp/next" "$tmp/merged"
+  done
+  if ! grep -q '^add ' "$tmp/changes"; then
+    info "the tailnet policy already has everything in $what"
+    grep '^keep ' "$tmp/changes" | sed 's/^/  /' >&2 || true
+    return 0
+  fi
+  diff -u --label "tailnet (live)" --label "tailnet (with $what added)" "$tmp/live" "$tmp/merged" || true
+  echo "Adds (nothing in the live policy is removed or changed):"
+  sed -n 's/^add /  + /p' "$tmp/changes"
+  if grep -q '^keep ' "$tmp/changes"; then
+    echo "Left as they are in the live policy (they differ from $what):"
+    sed -n 's/^keep /  = /p' "$tmp/changes"
+  fi
+
+  ts_api "$token" -X POST -H 'Content-Type: application/hujson' --data-binary @"$tmp/merged" \
+    -o "$tmp/validate" "$url/validate" || die "validation request failed"
+  if grep -q '"message"' "$tmp/validate"; then cat "$tmp/validate" >&2; echo >&2; die "the merged policy does not validate"; fi
+  info "the merged policy validates"
+  if [[ $DRY_RUN == 1 ]]; then info "dry run: policy not applied"; return 0; fi
+
+  confirm "Add these to the tailnet policy?" || { info "policy not applied"; return 2; }
+  backup=${XDG_STATE_HOME:-$HOME/.local/state}/docker-server-stack/tailnet-policy-$(date +%Y%m%d-%H%M%S).hujson
+  mkdir -p "${backup%/*}" && cp "$tmp/live" "$backup"
+  info "previous policy saved to $backup"
+  ts_api "$token" -X POST -H 'Content-Type: application/hujson' ${etag:+-H "If-Match: $etag"} \
+    --data-binary @"$tmp/merged" -o /dev/null "$url" ||
+    die "push failed (if the policy changed in the meantime, run again to see the new diff)"
+  info "tailnet policy updated"
+}
+
+# service_body NAME PORTS TAG < CURRENT-JSON: the Service with our ports (and TAG, if given) added; keeps the rest.
+service_body() {
+  NAME=$1 PORTS=$2 TAG=$3 python3 -c '
+import json, os, sys
+s = json.load(sys.stdin); s.pop("id", None)
+s["name"] = os.environ["NAME"]
+s["ports"] = list(dict.fromkeys(s.get("ports", []) + os.environ["PORTS"].split()))
+if os.environ["TAG"]:
+    s["tags"] = list(dict.fromkeys(s.get("tags", []) + [os.environ["TAG"]]))
+json.dump(s, sys.stdout)'
+}
+
+# tailnet_approve TOKEN NODE NAME...: approve each svc:NAME on this machine unless Tailscale already has. Right
+# after `serve apply` a Service may not be known on the machine yet, so each is tried for a few seconds.
+tailnet_approve() {
+  local token=$1 node=$2 name code try approved pending=()
+  shift 2
+  for name in "$@"; do
+    approved=""
+    for try in 1 2 3 4 5; do
+      code=$(ts_call "$token" GET "services/svc:$name/device/$node/approved")
+      if [[ $code == 200 ]]; then approved=$(json_field approved <"$tmp/resp"); break; fi
+      sleep 2
+    done
+    if [[ $approved == true ]]; then continue; fi
+    echo '{"approved": true}' >"$tmp/body"
+    code=$(ts_call "$token" POST "services/svc:$name/device/$node/approved" "$tmp/body")
+    if [[ $code == 200 ]]; then info "approved svc:$name on this machine"; else pending+=("svc:$name"); fi
+  done
+  if ((${#pending[@]})); then
+    info "could not approve ${pending[*]} on this machine (an OAuth client needs Devices → Core and Services);"
+    info "approve them in the admin console → Services, or run setup again with an API access token"
+  fi
+}
+
+# Fallback nameserver next to this host's DNS. Tailscale upgrades known public resolvers like Quad9 to DoH.
+DNS_FALLBACK=9.9.9.9
+
+# dns_body HOST FALLBACK < DNS-CONFIGURATION: the configuration with HOST and FALLBACK added as global nameservers
+# (HOST first, both also used with an exit node) and Override DNS on; everything else kept. Writes it to stdout
+# and a summary of what changes to fd 3 (empty if nothing).
+dns_body() {
+  python3 -c '
+import json, os, sys
+host, fallback = sys.argv[1:3]
+conf = json.load(sys.stdin)
+servers = conf.get("nameservers") or []
+have = {s.get("address") for s in servers}
+added = [a for a in (host, fallback) if a not in have]
+new = [{"address": a, "useWithExitNode": True} for a in added]
+# The host goes first; the fallback after the existing ones.
+conf["nameservers"] = [s for s in new if s["address"] == host] + servers + [s for s in new if s["address"] != host]
+prefs = conf.setdefault("preferences", {})
+change = []
+if added: change.append("add nameservers " + ", ".join(added))
+if not prefs.get("overrideLocalDNS"): change.append("turn on Override DNS servers")
+prefs["overrideLocalDNS"] = True
+json.dump(conf, sys.stdout)
+with os.fdopen(3, "w") as f: f.write("; ".join(change))' "$@"
+}
+
+# The tag of the OAuth client behind TS_AUTHKEY. host/tailnet-policy.hujson makes it the owner of every
+# container's own tag (tag:exitnode, tag:public-proxy), so each container may request just its own.
+CONTAINER_CLIENT_TAG=tag:containers
+
+# Bring the tailnet in line with this stack: policy, MagicDNS, HTTPS certificates, one Tailscale Service per
+# SERVE name of the enabled modules (with all its ports), and the OAuth client behind TS_AUTHKEY.
+# Only adds or turns on; never removes a Service, a port or a key.
+tailnet_setup() {
+  [[ -f $ROOT_ENV ]] || die "no .env yet: run ./stack init"
+  command -v python3 >/dev/null || die "python3 is required"
+  local token rc=0 code mode m entry name target listen p have missing
+
+  # Services: name -> the TCP ports all its SERVE entries listen on. Each carries tag:<name>.
+  local -A ports=()
+  local -a order=()
+  mode=$(root_get TS_SERVE_MODE); mode=${mode:-service}
+  if [[ $mode == service ]]; then
+    while IFS= read -r m; do
+      load_conf "$m"
+      for entry in "${SERVE[@]}"; do
+        read -r name target listen <<<"$entry"
+        [[ -n ${ports[$name]+x} ]] || { ports[$name]=""; order+=("$name"); }
+        for p in $listen; do
+          p=tcp:${p##*:}
+          [[ " ${ports[$name]} " == *" $p "* ]] || ports[$name]+=" $p"
+        done
+      done
+    done < <(enabled_modules)
+  fi
+
+  token=$(ts_api_token setup)
+  ts_tmp
+
+  info "policy"
+  tailnet_policy "$token" || rc=$?
+  ((rc == 0 || rc == 2)) || exit "$rc"
+
+  local -a plan=() steps=()
+  code=$(ts_call "$token" GET dns/preferences)
+  [[ $code == 200 ]] || ts_fail "reading DNS preferences" dns
+  if [[ $(json_field magicDNS <"$tmp/resp") != true ]]; then
+    plan+=("turn on MagicDNS"); steps+=(magicdns)
+  fi
+  code=$(ts_call "$token" GET settings)
+  [[ $code == 200 ]] || ts_fail "reading tailnet settings" networking_settings
+  if [[ $(json_field httpsEnabled <"$tmp/resp") != true ]]; then
+    plan+=("turn on HTTPS certificates"); steps+=(https)
+  fi
+
+  [[ $mode == service ]] || info "TS_SERVE_MODE=$mode: no Tailscale Services needed"
+  local -a change
+  for name in "${order[@]}"; do
+    code=$(ts_call "$token" GET "services/svc:$name")
+    case $code in
+      404) plan+=("create svc:$name, tag:$name, ports${ports[$name]}"); steps+=("svc:$name") ;;
+      200)
+        have=$(json_field ports <"$tmp/resp")
+        missing=""
+        for p in ${ports[$name]}; do grep -qxF "$p" <<<"$have" || missing+=" $p"; done
+        change=()
+        [[ -n $missing ]] && change+=("add ports$missing")
+        json_field tags <"$tmp/resp" | grep -qxF "tag:$name" || change+=("add tag:$name")
+        if ((${#change[@]})); then
+          plan+=("svc:$name: $(IFS=,; echo "${change[*]}" | sed 's/,/, /g')"); steps+=("svc:$name")
+        fi ;;
+      *) ts_fail "reading svc:$name" services ;;
+    esac
+  done
+
+  local -a tags=("$CONTAINER_CLIENT_TAG")
+  if [[ -z $(root_get TS_AUTHKEY) ]]; then
+    plan+=("create an OAuth client for container logins (auth_keys, tags ${tags[*]}) and write it to TS_AUTHKEY in .env")
+    steps+=(authkey)
+  fi
+
+  # This machine: its tag (replacing any others), then its Services published and approved on it.
+  local ts=${TAILSCALE:-tailscale} node="" host_tags want
+  want=$(host_tag)
+  if "$ts" status --json >"$tmp/self" 2>/dev/null; then
+    node=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["Self"]["ID"])' <"$tmp/self" 2>/dev/null) || node=""
+    host_tags=$(python3 -c 'import json, sys; print(" ".join(json.load(sys.stdin)["Self"].get("Tags") or []))' <"$tmp/self")
+  fi
+  if [[ -z $node ]]; then
+    info "could not read this machine from tailscale (is it installed and logged in?): not tagging or publishing it"
+  elif [[ $host_tags != "$want" ]]; then
+    plan+=("tag this machine ($(hostname)) $want${host_tags:+, replacing $host_tags}"); steps+=(retag)
+  fi
+  # DNS: this host as a global nameserver (a module with TAILNET_DNS=1 serves DNS here), Quad9 as the fallback,
+  # and Override DNS on. Existing nameservers, split DNS and search paths stay.
+  local dns_wanted=0 dns_host="" dns_change
+  while IFS= read -r m; do load_conf "$m"; ((TAILNET_DNS)) && dns_wanted=1; done < <(enabled_modules)
+  if ((dns_wanted)); then
+    [[ -s $tmp/self ]] && dns_host=$(python3 -c '
+import json, sys
+print(next((a for a in json.load(sys.stdin)["Self"].get("TailscaleIPs") or [] if "." in a), ""))' <"$tmp/self" 2>/dev/null) || dns_host=""
+    if [[ -z $dns_host ]]; then
+      info "could not read this machine's Tailscale IP: not setting it as the tailnet's DNS server"
+    else
+      code=$(ts_call "$token" GET dns/configuration)
+      [[ $code == 200 ]] || ts_fail "reading the DNS configuration" dns
+      dns_change=$(dns_body "$dns_host" "$DNS_FALLBACK" <"$tmp/resp" 3>&1 >/dev/null)
+      [[ -n $dns_change ]] && { plan+=("DNS: $dns_change"); steps+=(dns); }
+    fi
+  fi
+
+  local publish=0
+  if [[ -n $node && $mode == service ]] && ((${#order[@]})); then
+    publish=1
+    plan+=("publish its Services (./stack serve apply) and approve any Tailscale holds for approval")
+  fi
+
+  if ((${#plan[@]} == 0)); then info "the tailnet is set up; nothing to change"; return 0; fi
+  echo "Changes:"
+  printf '  - %s\n' "${plan[@]}"
+  if [[ $DRY_RUN == 1 ]]; then info "dry run: nothing changed"; return 0; fi
+  confirm "Apply these changes?" || die "nothing changed"
+
+  local step body=$tmp/body key
+  local -a notag=()
+  for step in "${steps[@]}"; do
+    case $step in
+      magicdns)
+        echo '{"magicDNS": true}' >"$body"
+        code=$(ts_call "$token" POST dns/preferences "$body")
+        [[ $code == 200 ]] || ts_fail "turning on MagicDNS (it needs at least one DNS nameserver)" dns
+        info "MagicDNS on" ;;
+      dns)
+        # Read it again: an earlier step (MagicDNS) may have changed it.
+        code=$(ts_call "$token" GET dns/configuration)
+        [[ $code == 200 ]] || ts_fail "reading the DNS configuration" dns
+        dns_body "$dns_host" "$DNS_FALLBACK" <"$tmp/resp" >"$body" 3>/dev/null
+        code=$(ts_call "$token" POST dns/configuration "$body")
+        [[ $code == 200 ]] || ts_fail "setting the DNS nameservers (or by hand: admin console → DNS → Global nameservers: add $dns_host and $DNS_FALLBACK, turn on Override DNS servers)" dns
+        info "DNS: $dns_host first, then $DNS_FALLBACK, overriding local DNS" ;;
+      https)
+        echo '{"httpsEnabled": true}' >"$body"
+        code=$(ts_call "$token" PATCH settings "$body")
+        [[ $code == 200 ]] || ts_fail "turning on HTTPS certificates" networking_settings
+        info "HTTPS certificates on" ;;
+      svc:*)
+        name=${step#svc:}
+        # Keep what is already there (addresses, comment, extra ports) and add ours.
+        code=$(ts_call "$token" GET "services/$step")
+        [[ $code == 200 ]] || echo '{}' >"$tmp/resp"
+        cp "$tmp/resp" "$tmp/current"
+        service_body "$step" "${ports[$name]}" "tag:$name" <"$tmp/current" >"$body"
+        code=$(ts_call "$token" PUT "services/$step" "$body")
+        if [[ $code != 200 ]] && grep -qi 'tag' "$tmp/resp"; then
+          # The credential may not assign this tag (an OAuth client can't): keep the Service, skip the tag.
+          service_body "$step" "${ports[$name]}" "" <"$tmp/current" >"$body"
+          code=$(ts_call "$token" PUT "services/$step" "$body")
+          [[ $code == 200 ]] && notag+=("$step")
+        fi
+        [[ $code == 200 ]] || ts_fail "writing $step" services
+        if [[ " ${notag[*]} " == *" $step "* ]]; then info "$step:${ports[$name]} (untagged)"
+        else info "$step: tag:$name,${ports[$name]}"; fi ;;
+      authkey)
+        python3 -c '
+import json, sys
+json.dump({"keyType": "client", "description": "docker-server-stack containers",
+           "scopes": ["auth_keys"], "tags": sys.argv[1:]}, sys.stdout)' "${tags[@]}" >"$body"
+        code=$(ts_call "$token" POST keys "$body")
+        [[ $code == 200 ]] ||
+          ts_fail "creating the container OAuth client (an OAuth admin client also needs Keys → Auth Keys → Write with tags ${tags[*]}; an API access token needs nothing extra)" oauth_keys
+        key=$(json_field key <"$tmp/resp")
+        [[ $key == tskey-client-* ]] || die "unexpected answer when creating the OAuth client"
+        env_set_blank "$ROOT_ENV" TS_AUTHKEY "$key?ephemeral=false&preauthorized=true"
+        info "created the container OAuth client; TS_AUTHKEY written to .env" ;;
+      retag)
+        printf '{"tags": ["%s"]}' "$want" >"$body"
+        code=$(curl -sS -X POST -H @<(printf 'Authorization: Bearer %s\n' "$token") -H 'Content-Type: application/json' \
+          --data-binary @"$body" -o "$tmp/resp" -w '%{http_code}' "$TS_API/device/$node/tags") || code=000
+        if [[ $code == 200 ]]; then
+          info "this machine is now $want"
+        else
+          info "could not tag this machine ($(json_field message <"$tmp/resp" 2>/dev/null || echo "HTTP $code")); an OAuth client needs Devices → Core → Write with tag $want"
+          info "or by hand: admin console → Machines → $(hostname) → Edit ACL tags: add $want first, then remove the others"
+        fi ;;
+    esac
+  done
+  if ((publish)); then
+    info "publishing this machine's Services"
+    SERVE_FROM_SETUP=1 cmd_serve apply >/dev/null
+    tailnet_approve "$token" "$node" "${order[@]}"
+  fi
+  if ((${#notag[@]})); then
+    info "created without their tag (this credential may not assign tags): ${notag[*]}"
+    info "to tag them, run ./stack tailnet setup again with an API access token (TS_API_KEY=tskey-api-…)"
+  fi
+  ((rc == 2)) && info "the policy was not pushed; run ./stack tailnet setup again once it should be"
+  info "done"
+}
+
+cmd_tailnet() {
+  command -v curl >/dev/null || die "curl is required"
+  local rc=0
+  case ${1:-} in
+    policy)
+      local token
+      token=$(ts_api_token policy)
+      tailnet_policy "$token" || rc=$?
+      ((rc == 0)) || die "not applied" ;;
+    setup)  tailnet_setup ;;
+    *)      die "tailnet: policy or setup" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- main
+
+args=()
+for a in "$@"; do
+  case $a in
+    --dry-run)  DRY_RUN=1 ;;
+    -y|--yes)   ASSUME_YES=1 ;;
+    *)          args+=("$a") ;;
+  esac
+done
+set -- "${args[@]}"
+
+cmd=${1:-help}; shift || true
+case $cmd in
+  init|configure|up|down|pull|ps|logs|restart|config|dump|serve|tailnet) check_enabled ;;
+esac
+case $cmd in
+  init)                                  cmd_init ;;
+  install)                               cmd_install ;;
+  configure)                             cmd_configure "$@" ;;
+  enable)                                cmd_enable "$@" ;;
+  disable)                               cmd_disable "$@" ;;
+  list)                                  cmd_list ;;
+  extensions)                            cmd_extensions ;;
+  up|down|pull|ps|logs|restart|config)   cmd_compose_verb "$cmd" "$@" ;;
+  compose)                               cmd_compose "$@" ;;
+  dump)                                  cmd_dump "$@" ;;
+  serve)                                 cmd_serve "$@" ;;
+  tailnet)                               cmd_tailnet "$@" ;;
+  help|-h|--help)                        usage ;;
+  *)                                     usage; exit 1 ;;
+esac

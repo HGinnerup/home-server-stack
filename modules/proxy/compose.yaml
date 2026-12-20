@@ -1,0 +1,70 @@
+# Public reverse proxy. PIA forwards one inbound port; pia-port-forward.sh DNATs it to NPM's 443
+# and publishes IP + port to deSEC (A and HTTPS records). NPM reaches the services it proxies over
+# the tailnet, through the tailscale sidecar in the same namespace (tailnet node public-proxy).
+services:
+  gluetun-nginx:
+    extends: { file: ../../lib/pia-gateway.yaml, service: pia-gateway }
+    container_name: gluetun-nginx
+    sysctls:
+      net.ipv4.conf.all.route_localnet: 1
+      # 1 only when PROXY_EXIT_NODE=1: the sidecar is then also an exit node.
+      net.ipv4.ip_forward: ${PROXY_EXIT_NODE:-0}
+    # MagicDNS first, so NPM resolves <svc>.<tailnet>.ts.net; the fallback keeps the gateway able to
+    # reach PIA while Tailscale is down or not up yet.
+    dns:
+      - 100.100.100.100
+      - ${PROXY_FALLBACK_DNS:-1.1.1.1}
+    environment:
+      LOC: ${PIA_REGION_NGINX:?set PIA_REGION_NGINX in modules/proxy/.env}
+      PORT_FORWARDING: 1
+      PORT_SCRIPT: /portscript.sh
+      PORT_FATAL: 1
+      EXIT_ON_FATAL: 1
+      FIREWALL: 0
+      VPNDNS: 0
+      # Exit-node traffic may leave only through wg0 (this gateway has no PIA firewall).
+      POST_UP: /forward.sh
+      DYNDNS_DESEC_DOMAIN: ${DYNDNS_DESEC_DOMAIN:?}
+      DYNDNS_DESEC_TOKEN: ${DYNDNS_DESEC_TOKEN:?}
+    volumes:
+      - ${CONFIG_PATH:?}/proxy/pia-nginx:/pia
+      - ./pia-port-forward.sh:/portscript.sh:ro
+      - ../../lib/exit-forward.sh:/forward.sh:ro
+    ports:
+      - 80:80
+      - 443:443
+      - 81:81   # NPM admin UI
+
+  tailscale:
+    extends: { file: ../../lib/tailscale-sidecar.yaml, service: tailscale-sidecar }
+    container_name: ts-public-proxy
+    network_mode: service:gluetun-nginx
+    depends_on:
+      gluetun-nginx:
+        condition: service_healthy
+        restart: true
+    environment:
+      TS_HOSTNAME: public-proxy
+      TS_EXTRA_ARGS: --advertise-tags=tag:public-proxy${PROXY_EXIT_NODE:+ --advertise-exit-node}
+    volumes:
+      - ${CONFIG_PATH:?}/proxy/tailscale-proxy:/var/lib/tailscale
+
+  nginx:
+    image: jc21/nginx-proxy-manager:latest
+    container_name: nginx
+    network_mode: service:gluetun-nginx
+    depends_on:
+      gluetun-nginx:
+        condition: service_healthy
+        restart: true
+    volumes:
+      - ${CONFIG_PATH:?}/proxy/nginx:/data
+      - ${CONFIG_PATH:?}/proxy/nginx/letsencrypt:/etc/letsencrypt
+    healthcheck:
+      # If the tunnel reconnects, the shared namespace loses its default route: exit and get re-attached.
+      test: ["CMD-SHELL", "grep -q '00000000' /proc/net/route || kill 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    restart: unless-stopped

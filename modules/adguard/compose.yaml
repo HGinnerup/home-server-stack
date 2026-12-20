@@ -1,0 +1,27 @@
+# AdGuard Home: DNS with ad and tracker blocking for the tailnet (and the LAN).
+# DNS (53, UDP and TCP) is published on every host address: Tailscale Services carry TCP only, so tailnet
+# clients reach it at this host's Tailscale IP, set as a global nameserver by `./stack tailnet setup`.
+# The router doesn't forward 53, so it isn't reachable from the internet. Admin UI: svc:adguard.
+services:
+  adguardhome:
+    image: adguard/adguardhome:v1.0.2
+    container_name: adguardhome
+    environment:
+      TZ: ${TZ:-UTC}
+    volumes:
+      # conf/AdGuardHome.yaml is seeded by prepare() in module.conf on the first `./stack up`.
+      - ${CONFIG_PATH:?}/adguard/adguardhome/conf:/opt/adguardhome/conf
+      - ${CONFIG_PATH:?}/adguard/adguardhome/work:/opt/adguardhome/work
+    ports:
+      - 53:53/udp
+      - 53:53/tcp
+      - 127.0.0.1:3053:80
+    # Blocklist updates briefly hold the old and the new list in memory; cap it so a spike can't starve the host.
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/login.html"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped

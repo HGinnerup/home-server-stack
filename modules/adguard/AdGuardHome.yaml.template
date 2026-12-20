@@ -1,0 +1,37 @@
+# Seed config for AdGuard Home v1.0 (schema 35), written once by prepare() in module.conf. AdGuard fills
+# everything not listed here with its defaults, and writes the full file when settings change in the UI.
+schema_version: 35
+http:
+  address: 0.0.0.0:80
+users:
+  - name: "@ADGUARD_USER@"
+    password: "@ADGUARD_HASH@"
+dns:
+  bind_hosts:
+    - 0.0.0.0
+  port: 53
+  # Encrypted upstream (DoH). The bootstrap servers only resolve dns.quad9.net itself.
+  upstream_dns:
+    - https://dns.quad9.net/dns-query
+  bootstrap_dns:
+    - 9.9.9.9
+    - 149.112.112.112
+  cache_enabled: true
+# Short retention keeps the database small on the SD card.
+querylog:
+  enabled: true
+  file_enabled: true
+  interval: 24h
+statistics:
+  enabled: true
+  interval: 24h
+# One consolidated list. More lists cost memory, mostly during the daily update.
+filters:
+  - enabled: true
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_34.txt
+    name: HaGeZi's Normal Blocklist
+    id: 1
+filtering:
+  protection_enabled: true
+  filtering_enabled: true
+  filters_update_interval: 24

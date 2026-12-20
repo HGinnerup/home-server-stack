@@ -1,0 +1,9 @@
+[Unit]
+Description=Database dumps for backup (./stack dump)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=@STACK_USER@
+ExecStart=@STACK_DIR@/stack dump

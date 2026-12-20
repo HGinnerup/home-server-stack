@@ -1,0 +1,13 @@
+# Append-only: a compromised source can add snapshots but not delete or overwrite old ones.
+# --private-repos: each user can only reach /<user>/.
+services:
+  rest-server:
+    image: restic/rest-server:0.15.0
+    container_name: restic-rest-server
+    environment:
+      OPTIONS: --append-only --private-repos
+    volumes:
+      - ${BACKUP_TARGET_PATH:-${BASE_PATH}/restic}:/data
+    ports:
+      - 127.0.0.1:8000:8000
+    restart: unless-stopped

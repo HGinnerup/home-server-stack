@@ -1,0 +1,16 @@
+# Bound to 127.0.0.1 only: reached through `tailscale serve` (svc:vault). Never put it behind the public proxy.
+services:
+  vaultwarden:
+    image: vaultwarden/server:1.37.5
+    container_name: vaultwarden
+    oom_score_adj: -1000      # SQLite inside: never chosen by the OOM killer or earlyoom (agents/host.md → Memory)
+    environment:
+      DOMAIN: ${VW_DOMAIN:?set VW_DOMAIN in modules/vaultwarden/.env}
+      ADMIN_TOKEN: ${VW_ADMIN_TOKEN:-}
+      SIGNUPS_ALLOWED: ${VW_SIGNUPS_ALLOWED:-false}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ${CONFIG_PATH:?}/vaultwarden/vaultwarden:/data
+    ports:
+      - 127.0.0.1:8222:80
+    restart: unless-stopped

@@ -1,0 +1,22 @@
+// People and what they may reach. Copy to tailnet-policy.local.hujson (not in git: it holds email
+// addresses); `./stack tailnet setup` adds it to the live policy together with tailnet-policy.hujson.
+// Admins already reach everything. Everyone else reaches only what a grant here gives them.
+// Aim grants at Service tags (tag:<name>, one per svc:<name>), not at hosts, so they keep working when a
+// module moves to another server.
+{
+	"groups": {
+		"group:family": ["someone@example.com"],
+	},
+
+	"grants": [
+		// See their own photos (each app still has its own accounts).
+		{"src": ["group:family"], "dst": ["tag:photos"], "ip": ["tcp:443", "tcp:80"]},
+		// Their own Vaultwarden vault.
+		{"src": ["group:family"], "dst": ["tag:vault"], "ip": ["tcp:443"]},
+		// Use the exit nodes (PIA) for browsing.
+		{"src": ["group:family"], "dst": ["autogroup:internet"], "ip": ["*"]},
+		// DNS (AdGuard) needs no grant: everyone gets port 53. Its admin panel is admins-only; to hand it
+		// to someone else, uncomment (AdGuard logins are full admins):
+		// {"src": ["someone@example.com"], "dst": ["tag:adguard"], "ip": ["tcp:443"]},
+	],
+}

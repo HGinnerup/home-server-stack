@@ -1,0 +1,28 @@
+# Tailscale node that joins another container's network namespace (usually a PIA gateway). Modules extend it:
+#   extends: { file: ../../lib/tailscale-sidecar.yaml, service: tailscale-sidecar }
+# and add container_name, network_mode: service:<gateway>, depends_on, TS_HOSTNAME, a state volume
+# mounted at /var/lib/tailscale, and TS_EXTRA_ARGS with the node's --advertise-tags (required: TS_AUTHKEY is
+# an OAuth client secret, see .env.example and host/README.md).
+services:
+  tailscale-sidecar:
+    image: tailscale/tailscale:stable
+    cap_add: [NET_ADMIN, NET_RAW]
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:?set TS_AUTHKEY in .env}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "false"
+      # The image's iptables is the legacy backend, whose filter table the Pi's kernel lacks; the gateways use
+      # nf_tables, so Tailscale does too (2026-12-20).
+      TS_DEBUG_FIREWALL_MODE: nftables
+    healthcheck:
+      # Exit when the gateway's tunnel is gone (no default route). A node that is not logged in only turns
+      # unhealthy, and autoheal restarts it: Docker also runs this check every 5 s of the start period, and
+      # killing PID 1 then would end every login before it completes (2026-12-19).
+      test: ["CMD-SHELL", "grep -q '00000000' /proc/net/route || kill 1; tailscale status --peers=false >/dev/null"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+    restart: unless-stopped

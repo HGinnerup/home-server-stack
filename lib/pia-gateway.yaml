@@ -1,0 +1,18 @@
+# Base PIA WireGuard gateway. Modules extend it:
+#   extends: { file: ../../lib/pia-gateway.yaml, service: pia-gateway }
+# and add LOC, volumes (relative paths resolve against this folder, so mount scripts from the module), ports.
+services:
+  pia-gateway:
+    image: thrnz/docker-wireguard-pia:latest
+    cap_add:
+      - NET_ADMIN
+    sysctls:
+      net.ipv4.conf.all.src_valid_mark: 1
+    environment:
+      USER: ${PIA_USERNAME:?set PIA_USERNAME in .env}
+      PASS: ${PIA_PASSWORD:?set PIA_PASSWORD in .env}
+      LOCAL_NETWORK: ${LAN_SUBNET:?set LAN_SUBNET in .env}
+      PORT_PERSIST: 1
+      PORT_FILE: /pia/port.dat
+      RECONNECT: 1
+    restart: unless-stopped

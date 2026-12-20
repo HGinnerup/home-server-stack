@@ -1,0 +1,29 @@
+# One instance per region: ./stack runs this file as project stack-exitnode-<region> with
+# EXITNODE_REGION (PIA location id) and STACK_INSTANCE (slug of it) set.
+services:
+  pia:
+    extends: { file: ../../lib/pia-gateway.yaml, service: pia-gateway }
+    container_name: pia-exit-${STACK_INSTANCE:?run through ./stack}
+    sysctls:
+      net.ipv4.ip_forward: 1
+    environment:
+      LOC: ${EXITNODE_REGION:?run through ./stack}
+      # Forward tailnet clients' traffic out of the tunnel, and never around it.
+      POST_UP: /forward.sh
+    volumes:
+      - ${CONFIG_PATH:?}/exitnode/${STACK_INSTANCE}/pia:/pia
+      - ../../lib/exit-forward.sh:/forward.sh:ro
+
+  tailscale:
+    extends: { file: ../../lib/tailscale-sidecar.yaml, service: tailscale-sidecar }
+    container_name: ts-exit-${STACK_INSTANCE}
+    network_mode: service:pia
+    depends_on:
+      pia:
+        condition: service_healthy
+        restart: true
+    environment:
+      TS_HOSTNAME: pia-${STACK_INSTANCE}
+      TS_EXTRA_ARGS: --advertise-tags=tag:exitnode --advertise-exit-node
+    volumes:
+      - ${CONFIG_PATH:?}/exitnode/${STACK_INSTANCE}/tailscale:/var/lib/tailscale

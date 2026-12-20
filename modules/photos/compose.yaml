@@ -1,0 +1,70 @@
+# Based on Immich's upstream docker-compose.yml, with services renamed (immich-*) and env passed explicitly.
+x-db: &db
+  DB_HOSTNAME: immich-db
+  DB_USERNAME: immich
+  DB_PASSWORD: ${IMMICH_DB_PASSWORD:?}
+  DB_DATABASE_NAME: immich
+
+services:
+  immich-server:
+    image: ghcr.io/immich-app/immich-server:${IMMICH_VERSION:-v3}
+    container_name: immich-server
+    mem_limit: 1536m          # stateless: an upload/thumbnail spike restarts it, not the Pi (agents/host.md → Memory)
+    environment:
+      <<: *db
+      REDIS_HOSTNAME: immich-redis
+      TZ: ${TZ:-UTC}
+      IMMICH_MACHINE_LEARNING_URL: ${IMMICH_MACHINE_LEARNING_URL:-http://immich-ml:3003}
+    volumes:
+      - ${IMMICH_UPLOAD_PATH:-${BASE_PATH}/Photos}:/data
+      - /etc/localtime:/etc/localtime:ro
+    ports:
+      - 2283:2283
+    depends_on:
+      immich-redis:
+        condition: service_healthy
+      immich-db:
+        condition: service_healthy
+    healthcheck:
+      disable: false
+    restart: unless-stopped
+
+  immich-ml:
+    image: ghcr.io/immich-app/immich-machine-learning:${IMMICH_VERSION:-v3}
+    container_name: immich-ml
+    profiles: [ml]
+    environment:
+      TZ: ${TZ:-UTC}
+    volumes:
+      - model-cache:/cache
+    healthcheck:
+      disable: false
+    restart: unless-stopped
+
+  immich-redis:
+    image: docker.io/valkey/valkey:9@sha256:3add1a336a920ea54770a001ab6feb3da5fceea96a40373a3a2cd469b815f0b7
+    container_name: immich-redis
+    healthcheck:
+      test: redis-cli ping | grep -q PONG || exit 1
+    restart: unless-stopped
+
+  immich-db:
+    image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23
+    container_name: immich-db
+    oom_score_adj: -1000      # never chosen by the OOM killer or earlyoom (agents/host.md → Memory)
+    environment:
+      POSTGRES_USER: immich
+      POSTGRES_PASSWORD: ${IMMICH_DB_PASSWORD:?}
+      POSTGRES_DB: immich
+      POSTGRES_INITDB_ARGS: --data-checksums
+    volumes:
+      - ${CONFIG_PATH:?}/photos/immich/postgres:/var/lib/postgresql/data
+    shm_size: 128mb
+    healthcheck:
+      disable: false
+    restart: unless-stopped
+
+# A Docker volume on purpose: the models are downloaded again when lost. Persistent data goes in
+# ${CONFIG_PATH}/photos (database) and IMMICH_UPLOAD_PATH.
+volumes:
+  model-cache:

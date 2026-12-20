@@ -1,0 +1,6 @@
+.env
+modules.enabled
+/data
+*.corrupt-*
+host/tailnet-policy.local.hujson
+/extensions/

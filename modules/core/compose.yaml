@@ -1,0 +1,26 @@
+# Container names and the portainer_data volume match the old `docker run` setup, so existing data is reused.
+services:
+  autoheal:
+    image: willfarrell/autoheal:latest
+    container_name: autoheal-stack-autoheal-1
+    network_mode: none
+    environment:
+      AUTOHEAL_CONTAINER_LABEL: all
+      AUTOHEAL_INTERVAL: 5
+      AUTOHEAL_START_PERIOD: 0
+      AUTOHEAL_DEFAULT_STOP_TIMEOUT: 60
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: always
+
+  portainer:
+    image: portainer/portainer-ce:lts
+    container_name: portainer
+    ports:
+      - 9443:9443
+      - 8000:8000
+    volumes:
+      - ${CONFIG_PATH:?}/core/portainer:/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: always

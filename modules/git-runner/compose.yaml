@@ -1,0 +1,56 @@
+# Jobs run as containers inside the docker-in-docker daemon, not on the host's Docker.
+services:
+  docker:
+    image: data.forgejo.org/oci/docker:dind
+    container_name: forgejo-runner-dind
+    mem_limit: 1g             # CI jobs run in here; a big build fails instead of hanging the Pi
+    hostname: docker          # the generated TLS certificate is issued for "docker"
+    privileged: true
+    environment:
+      DOCKER_TLS_CERTDIR: /certs
+    volumes:
+      - certs:/certs
+      - dind:/var/lib/docker
+    restart: unless-stopped
+
+  runner:
+    image: data.forgejo.org/forgejo/runner:13
+    container_name: forgejo-runner
+    user: ${PUID:-1000}:${PGID:-1000}
+    depends_on: [docker]
+    working_dir: /data
+    environment:
+      DOCKER_HOST: tcp://docker:2376
+      DOCKER_CERT_PATH: /certs/client
+      DOCKER_TLS_VERIFY: "1"
+    volumes:
+      - ${CONFIG_PATH:?}/git-runner/forgejo-runner:/data
+      - certs:/certs:ro
+    command: >-
+      sh -c 'until [ -f .runner ]; do echo "not registered yet: see modules/git-runner/README.md"; sleep 60; done;
+      [ -f config.yml ] || forgejo-runner generate-config > config.yml;
+      exec forgejo-runner daemon --config config.yml'
+    restart: unless-stopped
+
+  # One-off: ./stack compose git-runner run --rm register
+  register:
+    image: data.forgejo.org/forgejo/runner:13
+    profiles: [register]
+    user: ${PUID:-1000}:${PGID:-1000}
+    working_dir: /data
+    volumes:
+      - ${CONFIG_PATH:?}/git-runner/forgejo-runner:/data
+    command:
+      - forgejo-runner
+      - register
+      - --no-interactive
+      - --instance=${FORGEJO_URL:-}
+      - --token=${RUNNER_TOKEN:-}
+      - --name=${RUNNER_NAME:-runner}
+      - --labels=${RUNNER_LABELS:-docker:docker://node:22-bookworm}
+
+# Docker volumes on purpose: dind is Docker's own image store, which needs a filesystem the NTFS drive can't
+# give, and both are rebuilt when lost. Persistent data goes in ${CONFIG_PATH}/git-runner.
+volumes:
+  certs:
+  dind:

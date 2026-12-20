@@ -1,0 +1,21 @@
+# Backrest sees all of BASE_PATH read-only at /userdata. Database dumps from `./stack dump`
+# land in ${CONFIG_PATH}/_dumps, i.e. /userdata/server_config/_dumps.
+services:
+  backrest:
+    image: garethgeorge/backrest:v1.14
+    container_name: backrest
+    hostname: ${BACKREST_HOSTNAME:-stack}
+    environment:
+      BACKREST_DATA: /data
+      BACKREST_CONFIG: /config/config.json
+      XDG_CACHE_HOME: /cache
+      TMPDIR: /tmp
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ${CONFIG_PATH:?}/backup/backrest/data:/data
+      - ${CONFIG_PATH:?}/backup/backrest/config:/config
+      - ${CONFIG_PATH:?}/backup/backrest/cache:/cache
+      - ${BASE_PATH:?}:/userdata:ro
+    ports:
+      - 127.0.0.1:9898:9898
+    restart: unless-stopped

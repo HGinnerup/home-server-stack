@@ -1,0 +1,49 @@
+// The stack's shared part of the tailnet policy. `./stack tailnet setup` (and `tailnet policy`) ADD whatever of
+// it the live policy lacks, together with tailnet-policy.local.hujson (people: groups and their grants, not in
+// git), each extension's tailnet-policy.hujson and the running host's own part, generated from its enabled modules:
+//   - tagOwners: tag:host-<hostname> (TS_HOST_TAG) and tag:<name> for each Service it hosts (svc:<name>);
+//   - autoApprovers.services: each of its Services, approved on this host's tag only;
+//   - grants: from this host's tag to what its modules list in NEEDS (module.conf).
+// Merges never remove or change anything; remove rules in the admin console.
+{
+	"tagOwners": {
+		// Containers that join the tailnet log in with one OAuth client (TS_AUTHKEY) tagged tag:containers. Its
+		// keys may only carry the client's exact tags or tags it owns, so it owns each container's tag.
+		"tag:containers":   ["autogroup:admin"],
+		"tag:exitnode":     ["autogroup:admin", "tag:containers"], // exitnode module: pia-<region>
+		"tag:public-proxy": ["autogroup:admin", "tag:containers"], // proxy module: public-proxy
+	},
+
+	"grants": [
+		// Admins reach every device and Service, and the internet through exit nodes. Nobody else gets anything
+		// unless a grant says so: see tailnet-policy.local.example.hujson.
+		{"src": ["autogroup:admin"], "dst": ["*"], "ip": ["*"]},
+
+		// The public proxy (tag:public-proxy) reaches only what NPM publishes on the internet: grant each such
+		// Service on its app's port and on 80/443, which every Service also serves (SERVE in module.conf), in the
+		// file of whoever publishes it (tailnet-policy.local.hujson or an extension's tailnet-policy.hujson).
+		// Keep them in step with NPM's proxy hosts. Example:
+		// {"src": ["tag:public-proxy"], "dst": ["svc:photos"], "ip": ["tcp:2283", "tcp:80", "tcp:443"]},
+	],
+
+	"autoApprovers": {
+		"exitNode": ["tag:exitnode", "tag:public-proxy"],
+	},
+
+	"ssh": [
+		// Everyone may SSH to their own devices, re-checked periodically (Tailscale's default).
+		{
+			"action": "check",
+			"src":    ["autogroup:member"],
+			"dst":    ["autogroup:self"],
+			"users":  ["autogroup:nonroot", "root"],
+		},
+		// Only admins reach tagged hosts (servers, exit nodes): autogroup:self does not cover them.
+		{
+			"action": "check",
+			"src":    ["autogroup:admin"],
+			"dst":    ["autogroup:tagged"],
+			"users":  ["autogroup:nonroot"],
+		},
+	],
+}

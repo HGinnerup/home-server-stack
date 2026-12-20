@@ -1,0 +1,9 @@
+[Unit]
+Description=Nightly database dumps before the Backrest backup
+
+[Timer]
+OnCalendar=*-*-* 02:30
+Persistent=true
+
+[Install]
+WantedBy=timers.target
