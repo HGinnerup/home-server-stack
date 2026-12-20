@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1340" viewBox="0 0 2000 1340" font-family="'Fira Sans', 'Source Sans 3', 'Noto Sans', 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>How it fits together</title>
+<desc>Your devices reach every module on a Raspberry Pi over a private Tailscale tailnet, the internet reaches only the public proxy, modules with a VPN tunnel are marked PIA, extensions add your own modules, and backups go to a second device.</desc>
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker></defs>
+<rect width="2000" height="1340" fill="#ffffff"/>
+<rect x="130" y="48" width="600" height="140" rx="18" fill="#eef2ff" stroke="#818cf8" stroke-width="3"/>
+<text x="430.0" y="106" text-anchor="middle" font-size="34" font-weight="700" fill="#111827">Your own devices</text>
+<text x="430.0" y="150" text-anchor="middle" font-size="27" fill="#374151">phone, laptop, TV, each on Tailscale</text>
+<rect x="1040" y="48" width="500" height="140" rx="18" fill="#eef2ff" stroke="#818cf8" stroke-width="3"/>
+<text x="1290.0" y="106" text-anchor="middle" font-size="34" font-weight="700" fill="#111827">The internet</text>
+<text x="1290.0" y="150" text-anchor="middle" font-size="27" fill="#374151">only what you choose to publish</text>
+<rect x="60" y="260" width="1880" height="865" rx="28" fill="#f0fdf4" stroke="#22c55e" stroke-width="4" stroke-dasharray="18 12"/>
+<line x1="432" y1="188" x2="432" y2="346" stroke="#475569" stroke-width="3" marker-end="url(#ar)"/>
+<text x="452" y="243" font-size="25" font-style="italic" fill="#475569">private, over Tailscale</text>
+<rect x="100" y="352" width="1300" height="680" rx="22" fill="#ffffff" stroke="#64748b" stroke-width="3"/>
+<text x="132" y="408" font-size="34" font-weight="700" fill="#111827">Raspberry Pi 5, 4 GB</text>
+<text x="132" y="452" font-size="27" fill="#374151">one Docker Compose project per module, no shared Docker network;</text>
+<text x="132" y="490" font-size="27" fill="#374151">modules find each other by name on the tailnet</text>
+<rect x="132" y="524" width="290" height="128" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="2.5"/>
+<text x="152" y="568" font-size="30" font-weight="700" fill="#111827">core</text>
+<text x="402" y="568" text-anchor="end" font-size="23" fill="#4b5563">60 MB</text>
+<text x="152" y="608" font-size="25" fill="#1f2937">autoheal, Portainer</text>
+<rect x="446" y="524" width="290" height="128" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="2.5"/>
+<text x="466" y="568" font-size="30" font-weight="700" fill="#111827">adguard</text>
+<text x="716" y="568" text-anchor="end" font-size="23" fill="#4b5563">120 MB</text>
+<text x="466" y="608" font-size="25" fill="#1f2937">ad-blocking DNS</text>
+<rect x="760" y="524" width="290" height="128" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="2.5"/>
+<text x="780" y="568" font-size="30" font-weight="700" fill="#111827">vaultwarden</text>
+<text x="1030" y="568" text-anchor="end" font-size="23" fill="#4b5563">60 MB</text>
+<text x="780" y="608" font-size="25" fill="#1f2937">passwords, tailnet only</text>
+<rect x="1074" y="524" width="290" height="128" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="2.5"/>
+<text x="1094" y="568" font-size="30" font-weight="700" fill="#111827">proxy</text>
+<text x="1344" y="568" text-anchor="end" font-size="23" fill="#4b5563">200 MB</text>
+<text x="1094" y="608" font-size="25" fill="#1f2937">Nginx Proxy Manager</text>
+<rect x="1268" y="620" width="80" height="30" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="2"/>
+<text x="1308" y="642" text-anchor="middle" font-size="20" font-weight="700" fill="#92400e">PIA</text>
+<rect x="132" y="668" width="290" height="128" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="2.5"/>
+<text x="152" y="712" font-size="30" font-weight="700" fill="#111827">photos</text>
+<text x="402" y="712" text-anchor="end" font-size="23" fill="#4b5563">1200 MB</text>
+<text x="152" y="752" font-size="25" fill="#1f2937">Immich photo backup</text>
+<rect x="446" y="668" width="290" height="128" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="2.5"/>
+<text x="466" y="712" font-size="30" font-weight="700" fill="#111827">git</text>
+<text x="716" y="712" text-anchor="end" font-size="23" fill="#4b5563">250 MB</text>
+<text x="466" y="752" font-size="25" fill="#1f2937">Forgejo with Actions</text>
+<rect x="760" y="668" width="290" height="128" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="2.5"/>
+<text x="780" y="712" font-size="30" font-weight="700" fill="#111827">sync</text>
+<text x="1030" y="712" text-anchor="end" font-size="23" fill="#4b5563">150 MB</text>
+<text x="780" y="752" font-size="25" fill="#1f2937">Syncthing</text>
+<rect x="1074" y="668" width="290" height="128" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="2.5"/>
+<text x="1094" y="712" font-size="30" font-weight="700" fill="#111827">backup</text>
+<text x="1344" y="712" text-anchor="end" font-size="23" fill="#4b5563">150 MB</text>
+<text x="1094" y="752" font-size="25" fill="#1f2937">Backrest (restic)</text>
+<rect x="132" y="812" width="290" height="128" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="2.5"/>
+<text x="152" y="856" font-size="30" font-weight="700" fill="#111827">exitnode</text>
+<text x="402" y="856" text-anchor="end" font-size="23" fill="#4b5563">80 MB</text>
+<text x="152" y="896" font-size="25" fill="#1f2937">exit nodes, per region</text>
+<rect x="326" y="908" width="80" height="30" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="2"/>
+<text x="366" y="930" text-anchor="middle" font-size="20" font-weight="700" fill="#92400e">PIA</text>
+<rect x="446" y="812" width="604" height="128" rx="12" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="2.5" stroke-dasharray="10 7"/>
+<text x="466" y="856" font-size="30" font-weight="700" fill="#111827">your own modules</text>
+<text x="466" y="896" font-size="25" fill="#1f2937">extensions: repos of yours, e.g. a private one,</text>
+<text x="466" y="926" font-size="25" fill="#1f2937">in extensions/&lt;name&gt;/, run like the rest</text>
+<rect x="1074" y="812" width="290" height="128" rx="12" fill="#fffbeb" stroke="#f59e0b" stroke-width="2" stroke-dasharray="8 6"/>
+<rect x="1094" y="830" width="80" height="30" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="2"/>
+<text x="1134" y="852" text-anchor="middle" font-size="20" font-weight="700" fill="#92400e">PIA</text>
+<text x="1190" y="854" font-size="25" fill="#1f2937">its own VPN</text>
+<text x="1094" y="894" font-size="25" fill="#1f2937">tunnel, which hides</text>
+<text x="1094" y="924" font-size="25" fill="#1f2937">your home address</text>
+<text x="132" y="1005" font-size="24" font-style="italic" fill="#4b5563">RAM estimates per module; ./stack list adds them up against the host's memory</text>
+<line x1="1320" y1="188" x2="1320" y2="518" stroke="#475569" stroke-width="3" marker-end="url(#ar)"/>
+<text x="1340" y="243" font-size="25" font-style="italic" fill="#475569">public names only</text>
+<rect x="1440" y="524" width="460" height="172" rx="18" fill="#ffffff" stroke="#64748b" stroke-width="3"/>
+<text x="1472" y="576" font-size="34" font-weight="700" fill="#111827">Second device</text>
+<text x="1472" y="622" font-size="29" font-weight="700" fill="#111827">backup-target</text>
+<text x="1472" y="664" font-size="25" fill="#1f2937">restic REST server, append-only</text>
+<rect x="1440" y="812" width="460" height="172" rx="18" fill="#ffffff" stroke="#64748b" stroke-width="3"/>
+<text x="1472" y="864" font-size="34" font-weight="700" fill="#111827">A stronger machine</text>
+<text x="1472" y="910" font-size="29" font-weight="700" fill="#111827">git-runner</text>
+<text x="1472" y="952" font-size="25" fill="#1f2937">Forgejo Actions builds (optional)</text>
+<path d="M1364,732 H1414 V610 H1434" fill="none" stroke="#475569" stroke-width="3" marker-end="url(#ar)"/>
+<text x="1446" y="742" font-size="25" font-style="italic" fill="#475569">versioned, encrypted</text>
+<text x="1446" y="776" font-size="25" font-style="italic" fill="#475569">backups from backup</text>
+<text x="100" y="1090" font-size="34" font-weight="700" fill="#111827">Your Tailscale tailnet:</text>
+<text x="480" y="1090" font-size="27" fill="#374151">every web UI gets its own name,</text>
+<text x="890" y="1090" font-size="27" font-family="'Fira Mono', 'DejaVu Sans Mono', Consolas, monospace" fill="#111827">https://&lt;name&gt;.&lt;tailnet&gt;.ts.net</text>
+<text x="1432" y="1090" font-size="27" fill="#374151">private by default</text>
+<rect x="60" y="1165" width="1880" height="150" rx="18" fill="#1e1e2e"/>
+<text x="100" y="1220" font-size="30" font-family="'Fira Mono', 'DejaVu Sans Mono', Consolas, monospace" fill="#86efac">./stack</text>
+<text x="262" y="1220" font-size="28" fill="#f1f5f9">install · enable · up · pull · dump · serve apply (publish each UI on the tailnet) · extensions</text>
+<text x="262" y="1272" font-size="28" fill="#f1f5f9">tailnet setup: policy, HTTPS, Services, tags and DNS through Tailscale's API, asking before each change</text>
+</svg>

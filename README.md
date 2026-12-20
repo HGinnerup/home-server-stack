@@ -3,6 +3,10 @@
 A modular home server for a Raspberry Pi that replaces cloud services with ones you own: passwords, git with CI, photos, file sync, private VPN egress and backups.
 Each capability is its own Docker Compose module, a host runs only the modules you pick (also modules kept in your own repos, as extensions), and everything is reached from your own devices over Tailscale instead of the open internet.
 
+![How it fits together: your devices reach every module on a Raspberry Pi over a private Tailscale tailnet, the internet reaches only the public proxy, modules with a VPN tunnel are marked PIA, extensions add modules of your own, and backups go to a second device](docs/images/how-it-fits-together.svg)
+
+The diagram above shows the modules on one Raspberry Pi with their RAM estimates, who can reach them, where modules of your own come in, and where backups and CI builds can run.
+
 ## Why use it
 Self-hosting a dozen services on one small board usually ends in one large compose file, ports opened on the router and secrets scattered across the setup.
 This stack keeps each service separate and private:
